@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""每日地形山水画：两种模式按日期种子轮换（约各半）。
+"""每日地形山水画：三种模式按日期种子轮换（seed%3，各约三分之一）。
 
-- 真实地形：从 AWS Terrain Tiles（Terrarium 编码，公开免密钥）取高程，
+- 真实地形（0）：从 AWS Terrain Tiles（Terrarium 编码，公开免密钥）取高程，
   渲染山体阴影 + 高程分层设色图。区域按日期种子随机选取，纯海洋区域自动换种子重试。
-- 虚构星球：numpy 多层值噪声生成全球高程场，同一渲染管线出图，
+- 虚构星球（1）：numpy 多层值噪声生成全球高程场，同一渲染管线出图，
   并自动生成星球档案（名字/参数/小传，全部虚构并在页面标注）。
+- 等高线艺术（2）：复用真实地形取数，手写 marching squares 画纯线条等高线
+  （米白底 + 墨色线，计曲线加粗，海岸线单独着色，最高点有标记）。
 """
 import hashlib, io, math, os, urllib.request
 from datetime import datetime, timedelta, timezone
@@ -36,6 +38,9 @@ def lonlat_to_tile(lon, lat, z):
     lat_r = math.radians(max(-85.0, min(85.0, lat)))
     y = int((1.0 - math.log(math.tan(lat_r) + 1.0 / math.cos(lat_r)) / math.pi) / 2.0 * n)
     return x, y
+
+def fmt_latlon(clat, clon):
+    return f"{abs(clat):.2f}°{'N' if clat >= 0 else 'S'}, {abs(clon):.2f}°{'E' if clon >= 0 else 'W'}"
 
 def tile_center_lonlat(z, x, y):
     n = 2 ** z
@@ -188,6 +193,105 @@ def planet_profile(seed, elev, land, ice_lat):
             "rotation": rotation, "moons": moons, "temp": temp, "atmo": atmo,
             "bio": bio, "max_elev": max_elev}
 
+# ---------- 等高线艺术模式 ----------
+
+def _smooth(v, passes=2):
+    """3x3 可分离平滑 [1,2,1]/4，去掉等高线锯齿。"""
+    for _ in range(passes):
+        p = np.pad(v, ((1, 1), (1, 1)), mode="edge")
+        v = (p[1:-1, :-2] + 2 * p[1:-1, 1:-1] + p[1:-1, 2:]) / 4.0
+        p = np.pad(v, ((1, 1), (1, 1)), mode="edge")
+        v = (p[:-2, 1:-1] + 2 * p[1:-1, 1:-1] + p[2:, 1:-1]) / 4.0
+    return v
+
+def _nice_interval(span, target=26):
+    """按高程范围取整间隔，使等高线条数最接近 target。"""
+    steps = (5, 10, 20, 25, 50, 100, 200, 250, 500, 1000)
+    return float(min(steps, key=lambda s: abs(span / s - target)))
+
+# marching squares 段表：边 0=上 1=右 2=下 3=左；角位 TL=1 TR=2 BR=4 BL=8
+_MS_SEG = {
+    1: [(3, 0)], 2: [(0, 1)], 3: [(3, 1)], 4: [(1, 2)],
+    6: [(0, 2)], 7: [(3, 2)], 8: [(2, 3)], 9: [(0, 2)],
+    11: [(1, 2)], 12: [(3, 1)], 13: [(0, 1)], 14: [(3, 0)],
+}
+
+def _ms_segments(v, level):
+    """对高程网格 v 求 level 等值线段（网格坐标）。只遍历被等值线穿过的格子。"""
+    above = v >= level
+    case = (above[:-1, :-1].astype(np.int8) + above[:-1, 1:].astype(np.int8) * 2
+            + above[1:, 1:].astype(np.int8) * 4 + above[1:, :-1].astype(np.int8) * 8)
+    ys, xs = np.nonzero((case > 0) & (case < 15))
+    segs = []
+    for i, j in zip(ys.tolist(), xs.tolist()):
+        vtl = v[i, j]; vtr = v[i, j + 1]; vbr = v[i + 1, j + 1]; vbl = v[i + 1, j]
+        pts = [None] * 4
+        if (vtl < level) != (vtr < level):
+            pts[0] = (j + (level - vtl) / (vtr - vtl), float(i))
+        if (vtr < level) != (vbr < level):
+            pts[1] = (float(j + 1), i + (level - vtr) / (vbr - vtr))
+        if (vbl < level) != (vbr < level):
+            pts[2] = (j + (level - vbl) / (vbr - vbl), float(i + 1))
+        if (vtl < level) != (vbl < level):
+            pts[3] = (float(j), i + (level - vtl) / (vbl - vtl))
+        c = int(case[i, j])
+        if c in (5, 10):  # 鞍点：按中心值决定连接方式
+            center_above = (vtl + vtr + vbr + vbl) / 4.0 >= level
+            if (c == 5) == center_above:
+                pairs = [(3, 0), (1, 2)]
+            else:
+                pairs = [(0, 1), (2, 3)]
+        else:
+            pairs = _MS_SEG.get(c, [])
+        for a, b in pairs:
+            if pts[a] is not None and pts[b] is not None:
+                segs.append((pts[a], pts[b]))
+    return segs
+
+def render_contour(elev):
+    """等高线艺术：米白底 + 墨色线条，计曲线加粗，海岸线蓝灰，最高点标记。
+    返回 (Image, interval, n_levels, peak_xy_img, max_elev)。"""
+    crop = elev[128:896, 0:1024]  # 与真实地形模式同一取景
+    h, w = crop.shape
+    grid = crop.reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))  # 512x384
+    grid = _smooth(grid, passes=2)
+    gh, gw = grid.shape
+    max_elev = float(grid.max())
+    interval = _nice_interval(max_elev, target=24)
+    levels = [interval * k for k in range(1, int(max_elev // interval) + 1)]
+    has_sea = float(grid.min()) < 0
+    out = Image.new("RGB", (1200, 900), (250, 247, 240))
+    # 海洋极淡蓝底，衬托陆地线条（仍以线条为主）
+    sea_mask = Image.fromarray(((grid <= 0) * 255).astype(np.uint8)).resize((1200, 862), Image.LANCZOS)
+    sea_layer = Image.new("RGB", (1200, 862), (232, 240, 244))
+    out.paste(sea_layer, (0, 0), sea_mask.point(lambda p: 255 if p > 128 else 0))
+    d = ImageDraw.Draw(out)
+    sx = 1199.0 / (gw - 1); sy = 861.0 / (gh - 1)
+    def draw_level(level, color, width):
+        for (x1, y1), (x2, y2) in _ms_segments(grid, level):
+            d.line([(x1 * sx, y1 * sy), (x2 * sx, y2 * sy)], fill=color, width=width)
+    n_levels = 0
+    if has_sea:
+        draw_level(0.0, (96, 128, 150), 2)  # 海岸线
+        n_levels += 1
+    for lv in levels:
+        is_index = (round(lv / interval) % 5 == 0)
+        draw_level(lv, (120, 92, 58) if is_index else (52, 62, 58), 2 if is_index else 1)
+        n_levels += 1
+    # 最高点标记
+    pi, pj = np.unravel_index(int(np.argmax(grid)), grid.shape)
+    px, py = pj * sx, pi * sy
+    d.polygon([(px, py - 9), (px - 7, py + 5), (px + 7, py + 5)], fill=(176, 64, 44))
+    label = f"{max_elev:.0f} m"
+    d.rectangle([px + 9, py - 11, px + 17 + 11 * len(label), py + 13], fill=(250, 247, 240))
+    d.text((px + 13, py - 8), label, font=load_font(19), fill=(120, 44, 30))
+    # 指北针（加底衬防与线条重叠）
+    d.rectangle([1148, 8, 1180, 74], fill=(250, 247, 240))
+    d.line([(1162, 46), (1162, 22)], fill=(52, 62, 58), width=2)
+    d.polygon([(1162, 14), (1157, 24), (1167, 24)], fill=(52, 62, 58))
+    d.text((1155, 48), "N", font=load_font(18), fill=(52, 62, 58))
+    return out, interval, n_levels, max_elev
+
 def render(elev, azimuth, equator_green=False, full_frame=False):
     hs = hillshade(elev, azimuth)
     img = tint(elev) * (0.35 + 0.85 * hs[:, :, None])
@@ -211,10 +315,10 @@ def main():
            if date_override else datetime.now(CST).date())
     base_seed = int(hashlib.sha256(day.isoformat().encode()).hexdigest()[:12], 16)
     mode_env = os.environ.get("TERRAIN_MODE", "").lower()
-    fiction = (mode_env == "fiction") if mode_env in ("fiction", "real") else (base_seed % 2 == 1)
+    mode = mode_env if mode_env in ("fiction", "real", "contour") else ("real", "fiction", "contour")[base_seed % 3]
     azimuth = float((base_seed >> 8) % 360)
 
-    if fiction:
+    if mode == "fiction":
         elev, land, ice_lat = fiction_field(base_seed)
         prof = planet_profile(base_seed, elev, land, ice_lat)
         out = render(elev, azimuth, equator_green=True, full_frame=True)
@@ -239,13 +343,23 @@ def main():
         if result is None:
             raise SystemExit("多次重试仍未找到陆地区域")
         elev, clon, clat, land = result
-        out = render(elev, azimuth)
-        max_elev = float(elev.max())
-        caption = f"{day.isoformat()}  center {clat:.2f}N {clon:.2f}E  max {max_elev:.0f} m"
-        today_block = (f"![今日地形山水画]({{rel}})\n\n"
-                       f"🌍 **真实地形** · 区域中心：{clat:.2f}°N, {clon:.2f}°E · "
-                       f"最高海拔 {max_elev:.0f} 米 · 陆地占比 {land*100:.0f}% · 光源方位 {azimuth:.0f}°")
-        summary = f"{day}: center {clat:.2f},{clon:.2f} max {max_elev:.0f}m land {land:.2f}"
+        if mode == "contour":
+            out, interval, n_levels, max_elev = render_contour(elev)
+            caption = (f"{day.isoformat()}  CONTOUR  center {clat:.2f}N {clon:.2f}E  "
+                       f"max {max_elev:.0f} m  interval {interval:.0f} m")
+            today_block = (f"![今日等高线艺术]({{rel}})\n\n"
+                           f"〰️ **等高线艺术** · 区域中心：{fmt_latlon(clat, clon)} · "
+                           f"最高海拔 {max_elev:.0f} 米 · 等高线间隔 {interval:.0f} 米 · "
+                           f"共 {n_levels} 条（计曲线加粗、蓝灰为海岸线，红三角为最高点）")
+            summary = f"{day}: CONTOUR center {clat:.2f},{clon:.2f} max {max_elev:.0f}m interval {interval:.0f}m levels {n_levels}"
+        else:
+            out = render(elev, azimuth)
+            max_elev = float(elev.max())
+            caption = f"{day.isoformat()}  center {clat:.2f}N {clon:.2f}E  max {max_elev:.0f} m"
+            today_block = (f"![今日地形山水画]({{rel}})\n\n"
+                           f"🌍 **真实地形** · 区域中心：{fmt_latlon(clat, clon)} · "
+                           f"最高海拔 {max_elev:.0f} 米 · 陆地占比 {land*100:.0f}% · 光源方位 {azimuth:.0f}°")
+            summary = f"{day}: center {clat:.2f},{clon:.2f} max {max_elev:.0f}m land {land:.2f}"
 
     d = ImageDraw.Draw(out)
     d.rectangle([0, 862, 1200, 900], fill=(12, 16, 20))
